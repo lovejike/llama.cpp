@@ -625,6 +625,9 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
+    int32_t moe_slot_bank = 0;          // LES: resident expert slots per routed layer, 0 = map experts with the file
+    bool    moe_predictor = false;      // LES: use the trained expert predictor in the model file for lookahead prefetch
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

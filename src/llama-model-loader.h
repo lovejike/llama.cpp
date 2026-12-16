@@ -28,6 +28,14 @@ enum llama_fver {
 const char * llama_file_version_name(llama_fver version);
 
 struct llama_model_loader {
+    // One LES expert-region carrier tensor: the interleaved expert bytes of a layer
+    // live in a single I8 tensor, and the file's own layout metadata gives them meaning.
+    struct llama_moe_region {
+        uint16_t idx    = 0; // source file index
+        size_t   offset = 0; // absolute offset of the tensor data in the file
+        size_t   nbytes = 0;
+    };
+
     // Holds information on a model weight
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
@@ -73,6 +81,14 @@ struct llama_model_loader {
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;
+    // tensors synthesized by create_tensor_alloc(), which have no entry in the file
+    int n_created_synthesized = 0;
+
+    // ggml context of the most recent create_tensor() / create_tensor_alloc() call.
+    // virtualize_expert_tensor() captures it right after creation: the decode-window
+    // views are created in the same context as their base tensor.
+    struct ggml_context * last_create_ctx = nullptr;
+    struct ggml_context * expert_ctx      = nullptr;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
@@ -123,6 +139,14 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+
+    // carriers taken out of weights_map by take_expert_region()
+    std::map<std::string, llama_moe_region> moe_regions;
+    // smallest file offset of any expert region, (size_t) -1 when there is none
+    size_t moe_region_begin = (size_t) -1;
+    // carrier tensor -> the ggml context it was created in (for in-place mapped levels)
+    std::map<const struct ggml_tensor *, struct ggml_context *> packed_carrier_ctx;
+
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -240,9 +264,69 @@ struct llama_model_loader {
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
+    // create a tensor that has no entry in the file, on the given buffer type
+    struct ggml_tensor * create_tensor_alloc(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t buft,
+        const std::string & name,
+        const std::initializer_list<int64_t> & ne,
+        enum ggml_type type);
+
+    // get (or create) the ggml context of a buffer type
+    struct ggml_context * ctx_for_buft(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t buft,
+        bool is_lazy = false);
+
+    // Reinterpret an expert tensor created from the file metadata as a slot-bank tensor:
+    // ne[2] becomes n_slots and the tensor leaves weights_map (its content is written at
+    // runtime by the LES slot runtime, not loaded from the file).
+    void virtualize_expert_tensor(
+        struct ggml_tensor * tensor,
+        int64_t n_expert,
+        int64_t n_slots,
+        enum ggml_type experts_type,
+        size_t bytes_per_expert);
+
+    // Make dst a view of src so that backend allocation only pays for src.
+    void alias_expert_slot_tensor(struct ggml_tensor * dst, struct ggml_tensor * src);
+
+    // Create a new view of `base` covering slots [slot_offset, slot_offset + n_slots).
+    struct ggml_tensor * window_expert_slot_tensor(
+        const char * name,
+        struct ggml_tensor * base,
+        int64_t slot_offset,
+        int64_t n_slots,
+        size_t bytes_per_expert);
+
+    // LES layout without a slot bank: create the carrier tensor (a file tensor) as an
+    // ordinary weight, so it is mapped and loaded with the rest of the file. Idempotent.
+    struct ggml_tensor * create_packed_carrier(
+        const llama_hparams & hparams,
+        const buft_list_t * buft_list_layer,
+        const std::string & name,
+        enum ggml_type expert_type,
+        const std::initializer_list<int64_t> & expert_ne);
+
+    // A typed 3-D view of one expert family inside a packed carrier.
+    struct ggml_tensor * packed_expert_view(
+        struct ggml_tensor * carrier,
+        const std::string & name,
+        enum ggml_type type,
+        const std::initializer_list<int64_t> & ne,
+        size_t offset_in_expert,
+        size_t expert_stride);
+
+    // takes a carrier tensor out of weights_map; returns nullptr when the name is not in the file
+    const llama_moe_region * take_expert_region(const char * name);
+
+    // smallest expert-region file offset, (size_t) -1 when there is none
+    size_t expert_region_offset() const;
+
     void done_getting_tensors(bool partial = false) const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr,
+                       size_t prefetch_limit = (size_t) -1);
 
     // byte range within a mapped file
     struct mapping_range {

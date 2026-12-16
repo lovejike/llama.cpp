@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-slot.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -172,6 +173,7 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -363,6 +365,23 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // LES: a prefill ubatch picks up to n_expert_used experts per token, so one layer may
+    // need n_ubatch * n_expert_used distinct experts at once. When the slot bank holds
+    // fewer slots than experts they may not fit, and the slot runtime throws mid-graph.
+    if (model.moe_slot_bank_enabled()) {
+        const uint32_t bank   = (uint32_t) model.moe_slot_bank_size();
+        const uint32_t n_exp  = model.hparams.n_expert;
+        const uint32_t n_used = std::max<uint32_t>(1, model.hparams.n_expert_used());
+        if (bank < n_exp) {
+            const uint32_t ub_max = std::max<uint32_t>(1, bank / n_used);
+            if (cparams.n_ubatch > ub_max) {
+                LLAMA_LOG_WARN("%s: n_ubatch %u -> %u (MoE slot bank %u < %u experts, top-%u)\n",
+                        __func__, cparams.n_ubatch, ub_max, bank, n_exp, n_used);
+                cparams.n_ubatch = ub_max;
+            }
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -676,6 +695,8 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    // stop any LES prefetch workers before the tensors/buffers they read are freed
+    moe_slots.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -1592,6 +1613,29 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
 
     cparams.n_threads       = n_threads;
     cparams.n_threads_batch = n_threads_batch;
+}
+
+void llama_context::set_moe_lookahead_prefetch_depth(int32_t depth) {
+    if (!moe_slots) {
+        return;
+    }
+    if (depth < 0) {
+        depth = 0;
+    }
+    if (depth > 16) {
+        depth = 16;
+    }
+    if (moe_slots->lookahead_prefetch_depth() == depth) {
+        return;
+    }
+    synchronize();
+    moe_slots->set_lookahead_prefetch_depth(depth);
+    // prefetch on/off and depth change the decode graph (router x hidden + top-k)
+    sched_need_reserve = true;
+}
+
+int32_t llama_context::get_moe_lookahead_prefetch_depth() const {
+    return moe_slots ? moe_slots->lookahead_prefetch_depth() : 0;
 }
 
 void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
@@ -3339,6 +3383,9 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_slots   =*/ moe_slots.get(),
+        /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
+                                ubatch.n_tokens <= (uint32_t) moe_slots->window_max_rows(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4929,6 +4976,14 @@ int32_t llama_n_threads(llama_context * ctx) {
 
 int32_t llama_n_threads_batch(llama_context * ctx) {
     return ctx->n_threads_batch();
+}
+
+void llama_set_moe_lookahead_prefetch_depth(llama_context * ctx, int32_t depth) {
+    ctx->set_moe_lookahead_prefetch_depth(depth);
+}
+
+int32_t llama_get_moe_lookahead_prefetch_depth(const llama_context * ctx) {
+    return ctx->get_moe_lookahead_prefetch_depth();
 }
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {

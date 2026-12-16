@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-slot.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -118,6 +119,9 @@ struct llama_context {
     void detach_threadpool();
 
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
+
+    void set_moe_lookahead_prefetch_depth(int32_t depth);
+    int32_t get_moe_lookahead_prefetch_depth() const;
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
@@ -359,6 +363,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_moe_slot_runtime> moe_slots;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

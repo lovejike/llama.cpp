@@ -1212,6 +1212,43 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+ggml_context * llama_model_loader::ctx_for_buft(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t buft,
+        bool is_lazy) {
+    const ctx_key key { buft, is_lazy };
+
+    auto it = ctx_map.find(key);
+    if (it == ctx_map.end()) {
+        // one ggml context per buffer type
+        int max_n_tensors = n_tensors;
+        max_n_tensors += 1;                   // duplicated output tensor
+        max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
+        // LES: expert windows and in-place expert views are created after the file tensors
+        max_n_tensors += hparams.n_layer()*16 + 64;
+        if (files.empty()) {
+            max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
+        }
+        const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ctx_size,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) {
+            throw std::runtime_error(format("failed to create ggml context"));
+        }
+
+        ctx_map.emplace(key, ctx);
+
+        return ctx;
+    }
+    return it->second.get();
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1219,35 +1256,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     bool is_lazy = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
-
-        auto it = ctx_map.find(key);
-        if (it == ctx_map.end()) {
-            // one ggml context per buffer type
-            int max_n_tensors = n_tensors;
-            max_n_tensors += 1;                   // duplicated output tensor
-            max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
-            if (files.empty()) {
-                max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
-            }
-            const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
-
-            ggml_init_params params = {
-                /*.mem_size   =*/ ctx_size,
-                /*.mem_buffer =*/ NULL,
-                /*.no_alloc   =*/ true,
-            };
-
-            ggml_context * ctx = ggml_init(params);
-            if (!ctx) {
-                throw std::runtime_error(format("failed to create ggml context"));
-            }
-
-            ctx_map.emplace(key, ctx);
-
-            return ctx;
-        }
-        return it->second.get();
+        return this->ctx_for_buft(hparams, buft, is_lazy);
     };
 
     auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
@@ -1526,6 +1535,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
+    last_create_ctx = ctx;
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1547,6 +1557,252 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+ggml_tensor * llama_model_loader::create_tensor_alloc(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t buft,
+        const std::string & name,
+        const std::initializer_list<int64_t> & ne,
+        enum ggml_type type) {
+    ggml_context * ctx = ctx_for_buft(hparams, buft);
+    last_create_ctx = ctx;
+
+    // do not add this to weights_map: the tensor has no data in the file
+    ggml_tensor * tensor = ggml_new_tensor(ctx, type, (int) ne.size(), ne.begin());
+    ggml_set_name(tensor, name.c_str());
+    n_created++;
+    n_created_synthesized++;
+    return tensor;
+}
+
+void llama_model_loader::virtualize_expert_tensor(
+        ggml_tensor * tensor,
+        int64_t n_expert,
+        int64_t n_slots,
+        enum ggml_type experts_type,
+        size_t bytes_per_expert) {
+    if (!tensor) {
+        return;
+    }
+    expert_ctx = last_create_ctx;
+    if (tensor->data || tensor->buffer) {
+        throw std::runtime_error("cannot virtualize an allocated expert tensor");
+    }
+    if (tensor->type != experts_type) {
+        throw std::runtime_error(format(
+            "expert tensor '%s' type %s does not match experts type %s",
+            ggml_get_name(tensor), ggml_type_name(tensor->type), ggml_type_name(experts_type)));
+    }
+    // ne[2] is still the original GGUF value (= n_expert) here; change it to n_slots.
+    // n_slots may exceed n_expert: with per-layer decode windows the same expert can
+    // occupy different slots in different layers. The RAM budget is checked by the model.
+    if (tensor->ne[2] != n_expert || n_slots <= 0) {
+        throw std::runtime_error(format("invalid slot geometry for expert tensor '%s'", ggml_get_name(tensor)));
+    }
+    if (ggml_nbytes(tensor) != bytes_per_expert * (size_t) n_expert) {
+        throw std::runtime_error(format("expert byte stride mismatch for tensor '%s'", ggml_get_name(tensor)));
+    }
+
+    const std::string name = ggml_get_name(tensor);
+    tensor->ne[2] = n_slots;
+    tensor->nb[3] = tensor->nb[2] * tensor->ne[2];
+
+    if (ggml_nbytes(tensor) != bytes_per_expert * (size_t) n_slots) {
+        throw std::runtime_error(format("virtual expert tensor '%s' has unexpected size", name.c_str()));
+    }
+    // remove from weights_map: load_all_data must not try to read it from the file
+    weights_map.erase(name);
+
+    LLAMA_LOG_INFO("%s: virtualized %s from %lld experts to %lld slots (%.2f MiB)\n",
+        __func__, name.c_str(), (long long) n_expert, (long long) n_slots,
+        ggml_nbytes(tensor) / 1024.0 / 1024.0);
+}
+
+void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor * src) {
+    if (!dst || !src) {
+        throw std::runtime_error("cannot alias a null expert slot tensor");
+    }
+    if (dst == src) {
+        return;
+    }
+    if (dst->data || dst->buffer || src->data || src->buffer) {
+        throw std::runtime_error(format(
+            "cannot alias already-allocated expert tensor '%s'", ggml_get_name(dst)));
+    }
+    if (dst->view_src) {
+        throw std::runtime_error(format(
+            "expert tensor '%s' is already a view", ggml_get_name(dst)));
+    }
+    if (dst->ne[0] != src->ne[0] || dst->ne[1] != src->ne[1] ||
+        dst->ne[2] > src->ne[2]) {
+        throw std::runtime_error(format(
+            "cannot alias expert tensor '%s' onto '%s': shape %lldx%lldx%lld vs %lldx%lldx%lld",
+            ggml_get_name(dst), ggml_get_name(src),
+            (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2],
+            (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2]));
+    }
+    if (ggml_nbytes(dst) > ggml_nbytes(src)) {
+        throw std::runtime_error(format(
+            "cannot alias expert tensor '%s' (%.2f MiB) onto smaller base '%s' (%.2f MiB)",
+            ggml_get_name(dst), ggml_nbytes(dst) / 1024.0 / 1024.0,
+            ggml_get_name(src), ggml_nbytes(src) / 1024.0 / 1024.0));
+    }
+    dst->view_src  = src;
+    dst->view_offs = 0;
+    dst->data      = nullptr;
+}
+
+ggml_tensor * llama_model_loader::window_expert_slot_tensor(
+        const char * name, ggml_tensor * base, int64_t slot_offset, int64_t n_slots,
+        size_t bytes_per_expert) {
+    if (!base || !expert_ctx) {
+        throw std::runtime_error("cannot create an expert window without a base / context");
+    }
+    if (slot_offset < 0 || n_slots <= 0 || bytes_per_expert == 0) {
+        throw std::runtime_error("invalid expert window range");
+    }
+    if ((size_t) (slot_offset + n_slots) * bytes_per_expert > ggml_nbytes(base)) {
+        throw std::runtime_error(format(
+            "expert window '%s' [%lld, %lld) exceeds base '%s' (%zu bytes)",
+            name, (long long) slot_offset, (long long) (slot_offset + n_slots),
+            ggml_get_name(base), ggml_nbytes(base)));
+    }
+
+    ggml_tensor * result = ggml_new_tensor_3d(expert_ctx, base->type,
+                                              base->ne[0], base->ne[1], n_slots);
+    ggml_set_name(result, name);
+    result->nb[1]   = base->nb[1];
+    result->nb[2]   = base->nb[2];
+    result->nb[3]   = base->nb[2] * n_slots;
+    result->view_src  = base;
+    result->view_offs = (size_t) slot_offset * bytes_per_expert;
+    result->data      = nullptr;
+    return result;
+}
+
+ggml_tensor * llama_model_loader::create_packed_carrier(
+        const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
+        ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne) {
+    ggml_tensor * meta = require_tensor_meta(name);
+    if (meta->type != GGML_TYPE_I8) {
+        throw std::runtime_error(format("expert carrier '%s' is %s, expected i8", name.c_str(), ggml_type_name(meta->type)));
+    }
+    if (!buft_list_layer || buft_list_layer->empty()) {
+        throw std::runtime_error(format("no buffer types for expert carrier '%s'", name.c_str()));
+    }
+
+    // Place it where a standard expert tensor would go: ask the same MUL_MAT_ID question
+    // with a proxy of the expert family's type and shape (the i8 carrier itself is not a
+    // valid mul_mat_id operand).
+    ggml_tensor proxy;
+    memset(&proxy, 0, sizeof(proxy));
+    proxy.type = expert_type;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        proxy.ne[i] = i < (int) expert_ne.size() ? expert_ne.begin()[i] : 1;
+    }
+    proxy.nb[0] = ggml_type_size(expert_type);
+    proxy.nb[1] = ggml_row_size(expert_type, proxy.ne[0]);
+    for (int i = 2; i < GGML_MAX_DIMS; ++i) {
+        proxy.nb[i] = proxy.nb[i - 1] * proxy.ne[i - 1];
+    }
+    ggml_backend_buffer_type_t buft = select_weight_buft(hparams, &proxy, nullptr, GGML_OP_MUL_MAT_ID, buft_list_layer);
+    if (!buft) {
+        throw std::runtime_error(format("failed to find a buffer type for expert carrier '%s'", name.c_str()));
+    }
+    // same rule as create_tensor: no host buffer with mmap
+    auto * buft_dev = ggml_backend_buft_get_device(buft);
+    if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!cpu_dev) {
+            throw std::runtime_error("no CPU backend found");
+        }
+        buft = ggml_backend_dev_buffer_type(cpu_dev);
+    }
+    // The experts are strided views into the carrier's raw bytes. An "extra" buffer type
+    // (e.g. CPU_REPACK) would rearrange those bytes on upload, and every view would read
+    // the wrong data, so only a plain buffer type of a device in this list is accepted.
+    bool plain_buft = buft == ggml_backend_cpu_buffer_type();
+    for (const auto & entry : *buft_list_layer) {
+        if (!entry.first) {
+            continue;
+        }
+        if (buft == ggml_backend_dev_buffer_type(entry.first) ||
+                buft == ggml_backend_dev_host_buffer_type(entry.first)) {
+            plain_buft = true;
+            break;
+        }
+    }
+    if (!plain_buft) {
+        throw std::runtime_error(format(
+            "expert carrier '%s': mapping an LES model in place is not supported with buffer type %s "
+            "(load it with a slot bank instead)", name.c_str(), ggml_backend_buft_name(buft)));
+    }
+
+    ggml_context * ctx = ctx_for_buft(hparams, buft);
+    if (ggml_tensor * existing = ggml_get_tensor(ctx, name.c_str())) {
+        return existing;
+    }
+    ggml_tensor * carrier = ggml_dup_tensor(ctx, meta);
+    ggml_set_name(carrier, name.c_str());
+    packed_carrier_ctx[carrier] = ctx;
+    n_created++;
+    return carrier;
+}
+
+ggml_tensor * llama_model_loader::packed_expert_view(
+        ggml_tensor * carrier, const std::string & name, ggml_type type,
+        const std::initializer_list<int64_t> & ne, size_t offset_in_expert, size_t expert_stride) {
+    const auto it = packed_carrier_ctx.find(carrier);
+    if (it == packed_carrier_ctx.end()) {
+        throw std::runtime_error(format("'%s' is not an expert carrier", carrier ? ggml_get_name(carrier) : "(null)"));
+    }
+    if (ne.size() != 3) {
+        throw std::runtime_error(format("expert view '%s' must be 3-D", name.c_str()));
+    }
+    const int64_t ne0 = ne.begin()[0], ne1 = ne.begin()[1], ne2 = ne.begin()[2];
+    const size_t row = ggml_row_size(type, ne0);
+    if (ne2 != carrier->ne[3] || expert_stride != (size_t) carrier->ne[0] ||
+            offset_in_expert + row * (size_t) ne1 > expert_stride) {
+        throw std::runtime_error(format("expert view '%s' does not fit carrier '%s'", name.c_str(), ggml_get_name(carrier)));
+    }
+
+    ggml_tensor * view = ggml_new_tensor_3d(it->second, type, ne0, ne1, ne2);
+    ggml_set_name(view, name.c_str());
+    view->nb[1]     = row;
+    view->nb[2]     = expert_stride;
+    view->nb[3]     = expert_stride * (size_t) ne2;
+    view->view_src  = carrier;
+    view->view_offs = offset_in_expert;
+    view->data      = nullptr;
+    return view;
+}
+
+const llama_model_loader::llama_moe_region * llama_model_loader::take_expert_region(const char * name) {
+    if (!name) {
+        return nullptr;
+    }
+    const auto it = weights_map.find(name);
+    if (it == weights_map.end()) {
+        return nullptr;
+    }
+
+    llama_moe_region region;
+    region.idx    = it->second.idx;
+    region.offset = it->second.offs;
+    region.nbytes = ggml_nbytes(it->second.tensor);
+
+    weights_map.erase(it);
+    // it is in the file, just not bound by any architecture; count it as created so
+    // that done_getting_tensors() validates the tensor count correctly
+    n_created++;
+
+    moe_region_begin = std::min(moe_region_begin, region.offset);
+    return &moe_regions.emplace(name, region).first->second;
+}
+
+size_t llama_model_loader::expert_region_offset() const {
+    return moe_region_begin;
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {
@@ -1573,12 +1829,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
         }
     }
 
-    if (n_created > n_tensors) {
-        throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
+    const int n_from_file = n_created - n_created_synthesized;
+    if (n_from_file > n_tensors) {
+        throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_from_file));
     }
-    if (n_created < n_tensors) {
+    if (n_from_file < n_tensors) {
         if (!partial) {
-            throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
+            throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_from_file));
         }
         LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
                 __func__, n_created, n_tensors);
@@ -1590,7 +1847,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, size_t prefetch_limit) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1609,7 +1866,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // prefetch is a length here: prefetch_limit bounds the resident prefix so that
+            // an in-place LES model is not faulted in whole at load time
+            const size_t prefetch_size = prefetch ? prefetch_limit : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));

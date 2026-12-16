@@ -362,6 +362,13 @@ static bool ggml_backend_metal_buffer_type_shared_is_host(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+static bool ggml_backend_metal_buffer_type_shared_is_host_addressable(ggml_backend_buffer_type_t buft) {
+    // shared buffers use MTLResourceStorageModeShared, tensor->data is a real CPU pointer
+    return true;
+
+    GGML_UNUSED(buft);
+}
+
 static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_shared(int device) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -392,6 +399,7 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_shared(int devi
                     /* .get_alloc_size      = */ ggml_backend_metal_buffer_type_shared_get_alloc_size,
                     /* .get_alloc_size_n    = */ NULL,
                     /* .is_host             = */ ggml_backend_metal_buffer_type_shared_is_host,
+                    /* .is_host_addressable = */ ggml_backend_metal_buffer_type_shared_is_host_addressable,
                 },
                 /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_metal_reg(), i),
                 /* .context = */ raw_ctx,
@@ -518,6 +526,13 @@ static bool ggml_backend_metal_buffer_type_mapped_is_host(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+static bool ggml_backend_metal_buffer_type_mapped_is_host_addressable(ggml_backend_buffer_type_t buft) {
+    // mapped buffers wrap a host pointer, tensor->data points into host memory
+    return true;
+
+    GGML_UNUSED(buft);
+}
+
 static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int device) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -549,6 +564,7 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int devi
                     /* .get_alloc_size      = */ ggml_backend_metal_buffer_type_mapped_get_alloc_size,
                     /* .get_alloc_size_n    = */ NULL,
                     /* .is_host             = */ ggml_backend_metal_buffer_type_mapped_is_host,
+                    /* .is_host_addressable = */ ggml_backend_metal_buffer_type_mapped_is_host_addressable,
                 },
                 /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_metal_reg(), i),
                 /* .context = */ raw_ctx,

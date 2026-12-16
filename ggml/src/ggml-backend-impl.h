@@ -30,6 +30,8 @@ extern "C" {
         size_t                (*get_alloc_size_n)(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
         // (optional) check if tensor data is in host memory and uses standard ggml tensor layout (defaults to false)
         bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
+        // (optional) tensor->data is a valid pointer that the CPU can read/write directly (defaults to is_host)
+        bool                  (*is_host_addressable)(ggml_backend_buffer_type_t buft);
     };
 
     struct ggml_backend_buffer_type {

@@ -2782,6 +2782,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-slot-bank"}, "N",
+        "LES: number of resident routed expert slots per layer; the expert bytes in the model file are then read on demand (0 = map experts with the file)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("moe-slot-bank must be positive");
+            }
+            params.moe_slot_bank = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
+    add_opt(common_arg(
+        {"--moe-predictor"},
+        "use the trained expert predictor in the model file for lookahead prefetch, instead of "
+        "each block's own router (needs --moe-slot-bank; never changes the output)",
+        [](common_params & params) {
+            params.moe_predictor = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_PREDICTOR"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

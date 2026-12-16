@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_moe_experts_entry;
 
 // available models
 enum llm_type {
@@ -370,6 +371,15 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    // LES decode-window views: a slice of the same buffer as the layer base tensor
+    // (per-layer expert window), so decode slots survive across tokens.
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    // optional trained expert predictor, used only to decide what to prefetch
+    struct ggml_tensor * ffn_gate_inp_pred      = nullptr;
+    struct ggml_tensor * ffn_gate_inp_pred_prev = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1057,6 +1067,17 @@ struct llama_model {
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
+    // LES (Lookahead Expert Scheduling): routed experts carried by the model file
+    bool moe_slot_bank_enabled() const;
+    int32_t moe_slot_bank_size() const;
+    bool moe_expert_predictor_enabled() const;
+    ggml_backend_buffer_type_t moe_expert_predictor_buft() const;
+    int32_t moe_decode_window() const;
+    std::vector<int32_t> moe_layer_windows() const;
+    int32_t moe_prefetch_slots() const;
+    const struct llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
+    const struct llama_moe_experts_entry * moe_packed_entry(const char * tensor_name) const;
+
     // the RoPE of a layer, used by both the model graph and the K-shift
     virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;
 
@@ -1129,6 +1150,20 @@ struct llama_model_base : public llama_model {
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // Create an expert tensor that is allocated normally (never wrapped by the mmap buffer):
+    // its content is written at runtime by the LES slot runtime.
+    ggml_tensor * create_tensor_own_alloc(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, int flags);
+
+    // Create an expert tensor that has no entry in the GGUF (LES carrier layout):
+    // its geometry and type come from the file's `les.moe.layout` metadata.
+    ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, enum ggml_type type);
+
+    // LES layout without a slot bank: a strided view of one expert family in the mapped carrier.
+    ggml_tensor * create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
+            const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

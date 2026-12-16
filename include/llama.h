@@ -359,6 +359,17 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // LES (Lookahead Expert Scheduling): routed MoE experts and how many slots to
+        // keep resident per routed layer. A non-zero bank streams the expert bytes
+        // through a slot bank; zero maps them with the file (the same layout).
+        // A non-zero bank on a model that declares no `les.moe.layout` is rejected.
+        int32_t moe_slot_bank;
+
+        // Use the trained expert predictor in the model file to decide what to prefetch
+        // instead of each block's own router. Needs `moe_slot_bank` and the model must
+        // carry the predictor tensors. Only affects prefetch, never the output.
+        bool moe_expert_predictor;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -1124,6 +1135,12 @@ extern "C" {
 
     // Get the number of threads used for prompt and batch processing (multiple token).
     LLAMA_API int32_t llama_n_threads_batch(struct llama_context * ctx);
+
+    // LES look-ahead expert prefetch depth. 0 = off (no next-layer predict / prefetch).
+    // 1..16 = number of next-layer experts predicted and read ahead into the slot bank.
+    // No-op if the context has no slot bank. Rebuilds the decode graph.
+    LLAMA_API void llama_set_moe_lookahead_prefetch_depth(struct llama_context * ctx, int32_t depth);
+    LLAMA_API int32_t llama_get_moe_lookahead_prefetch_depth(const struct llama_context * ctx);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()
