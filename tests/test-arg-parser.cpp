@@ -106,6 +106,32 @@ static void test_config_and_data_dirs() {
         assert(fs::is_symlink(fs::symlink_status(new_dir / "config.ini")));
         assert(fs::exists(legacy_dir / "config.ini"));
     }
+
+    // moving a relative symlink would break it or select a different file with the same name
+    fs::remove(new_dir / "config.ini");
+    fs::rename(legacy_dir / "config.ini", legacy_dir / "team.ini");
+    fs::create_symlink("team.ini", legacy_dir / "config.ini");
+    for (bool collision : { false, true }) {
+        if (collision) {
+            std::ofstream f(new_dir / "team.ini");
+            f << "threads = 33\n";
+        }
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 55);
+        assert(fs::read_symlink(legacy_dir / "config.ini") == "team.ini");
+        assert(!fs::exists(fs::symlink_status(new_dir / "config.ini")));
+    }
+
+    // an absolute symlink can still be moved
+    fs::remove(legacy_dir / "config.ini");
+    const fs::path target = fs::absolute(legacy_dir / "team.ini");
+    fs::create_symlink(target, legacy_dir / "config.ini");
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 55);
+        assert(!fs::exists(fs::symlink_status(legacy_dir / "config.ini")));
+        assert(fs::read_symlink(new_dir / "config.ini") == target);
+    }
 #endif
 }
 

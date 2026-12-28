@@ -752,6 +752,17 @@ static void migrate_legacy_config(const std::filesystem::path & from, const std:
     if (fs::exists(fs::symlink_status(to, ec))) {
         return;
     }
+    // a relative link would resolve from a different directory after the move
+    const auto status = fs::symlink_status(from, ec);
+    if (ec) {
+        return;
+    }
+    if (fs::is_symlink(status)) {
+        const auto target = fs::read_symlink(from, ec);
+        if (ec || target.is_relative()) {
+            return;
+        }
+    }
     ec.clear();
     common_create_directories(to.parent_path(), ec);
     if (ec) {
@@ -796,7 +807,7 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         if (std::filesystem::exists(user, ec)) {
             paths.push_back(user);
         } else if (std::filesystem::exists(legacy, ec)) {
-            // fallback if the move failed (e.g. read-only mount or cross-device rename)
+            // fallback if the move was skipped or failed
             paths.push_back(legacy);
         }
     } catch (const std::exception & e) {

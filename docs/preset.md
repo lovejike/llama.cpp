@@ -102,7 +102,7 @@ These files are loaded on startup if present. A later file overrides an earlier 
 1. System-wide: `/etc/llama/config.ini` (or `%PROGRAMDATA%\llama\config.ini` on Windows). The old `llama.cpp` folder (`/etc/llama.cpp/config.ini` or `%PROGRAMDATA%\llama.cpp\config.ini`) is still read before it.
 2. User-level: `$XDG_CONFIG_HOME/llama/config.ini`, `~/.config/llama/config.ini` by default (or `%APPDATA%\llama\config.ini` on Windows)
 
-A user-level `config.ini` in the old `llama.cpp` folder is moved to the `llama` folder the first time a tool starts.
+A user-level `config.ini` in the old `llama.cpp` folder is moved to the `llama` folder the first time a tool starts, unless the destination already exists. Relative symlinks stay in the old folder so they keep pointing to the same file. If both configuration files exist, the one in `llama` takes precedence.
 
 The config file is applied first, then its options are overridden by ENV variables, CLI arguments and model presets (in router mode).
 
