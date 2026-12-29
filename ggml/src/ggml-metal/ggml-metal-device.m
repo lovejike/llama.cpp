@@ -1820,11 +1820,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_TRI:
             return ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
+        case GGML_OP_CUMSUM:
+            {
+                // the kernel scans a row in two levels of 1-D threadgroups, so it can cover at most max_threads^2 elements
+                const int64_t max_threads = (int64_t) dev->mtl_device.maxThreadsPerThreadgroup.width;
+                return has_simdgroup_reduction &&
+                    op->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous_rows(op->src[0]) &&
+                    op->src[0]->ne[0] <= max_threads * max_threads;
+            }
         case GGML_OP_GROUP_NORM:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&
