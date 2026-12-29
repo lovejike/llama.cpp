@@ -977,17 +977,28 @@ struct llm_tokenizer_bpe_session {
     virtual void tokenize(const std::string & text, std::vector<llama_token> & output) {
         auto tok_pre = vocab.get_pre_type();
 
+        // some tokenizers normalize the text to NFC before the pre-tokenization (tokenizer.ggml.normalizer.nfc)
+        std::string text_nfc;
+        const std::string * text_ptr = &text;
+        if (vocab.get_normalizer_opts().nfc && tok_pre != LLAMA_VOCAB_PRE_TYPE_RAON && tok_pre != LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE) {
+            for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
+                text_nfc += unicode_cpt_to_utf8(cpt);
+            }
+            text_ptr = &text_nfc;
+        }
+        const std::string & text_in = *text_ptr;
+
         std::vector<std::string> word_collection;
         if (tok_pre == LLAMA_VOCAB_PRE_TYPE_NEMOTRON_3_5_EMBD) {
             static const std::string zwnj = "\xe2\x80\x8c";
-            std::string normalized_text = text;
+            std::string normalized_text = text_in;
             replace_all(normalized_text, "[" + zwnj, "[");
             replace_all(normalized_text, "<" + zwnj, "<");
             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
             std::string normalized_text;
             bool space = false;
-            for (uint32_t cpt : unicode_cpts_from_utf8(text)) {
+            for (uint32_t cpt : unicode_cpts_from_utf8(text_in)) {
                 if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
                     if (!space) {
                         normalized_text += ' ';
@@ -1004,12 +1015,12 @@ struct llm_tokenizer_bpe_session {
             // The HF tokenizers of Raon-1 mini, EXAONE 4.5 and K-EXAONE apply an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
             std::string normalized_text;
-            for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
+            for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text_in))) {
                 normalized_text += unicode_cpt_to_utf8(cpt);
             }
             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
         } else {
-            word_collection = llama_vocab_regex_split(text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            word_collection = llama_vocab_regex_split(text_in, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
         }
 
         int final_prev_index = -1;
