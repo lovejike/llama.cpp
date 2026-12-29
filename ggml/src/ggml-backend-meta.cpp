@@ -520,6 +520,85 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
     return -1;
 }
 
+// A view that keeps the source layout may select only part of the split axis.
+// Compute the per-device slice lengths and the local view offsets for each device.
+static bool ggml_backend_meta_view_split_direct(
+        const struct ggml_tensor * view,
+        const struct ggml_tensor * src,
+        const struct ggml_backend_meta_split_state & src_ss,
+        size_t n_bufs,
+        struct ggml_backend_meta_split_state & view_ss,
+        size_t * view_offs) {
+    if (view->op != GGML_OP_VIEW || src == nullptr || view->view_src != src || view->src[0] != src) {
+        return false;
+    }
+    if (src_ss.axis < 0 || src_ss.axis >= GGML_MAX_DIMS) {
+        return false;
+    }
+    if (src_ss.n_segments != 1 || src_ss.nr[0] != 1) {
+        return false;
+    }
+    if (ggml_blck_size(src->type) != 1 || !ggml_is_contiguous(src)) {
+        return false;
+    }
+
+    const int axis = src_ss.axis;
+    for (int dim = 0; dim < GGML_MAX_DIMS; dim++) {
+        if (dim == axis) {
+            continue;
+        }
+        if (view->ne[dim] != src->ne[dim]) {
+            return false;
+        }
+        if (view->ne[dim] > 1 && view->nb[dim] != src->nb[dim]) {
+            return false;
+        }
+    }
+
+    const size_t axis_stride  = src->nb[axis];
+    const size_t outer_stride = axis + 1 < GGML_MAX_DIMS ? src->nb[axis + 1] : src->nb[axis] * src->ne[axis];
+    if (axis_stride == 0 || outer_stride == 0) {
+        return false;
+    }
+
+    const size_t view_offs_total = view->view_offs;
+    const size_t off_in_outer    = view_offs_total % outer_stride;
+    const size_t outer_units     = view_offs_total / outer_stride;
+    const size_t inner_off       = off_in_outer % axis_stride;
+    const int64_t start          = (off_in_outer - inner_off) / axis_stride;
+    const int64_t span           = view->ne[axis];
+    if (start < 0 || span < 0 || start + span > src->ne[axis]) {
+        return false;
+    }
+
+    memset(&view_ss, 0, sizeof(view_ss));
+    view_ss.axis       = static_cast<enum ggml_backend_meta_split_axis>(axis);
+    view_ss.n_segments = 1;
+    view_ss.nr[0]      = 1;
+
+    int64_t dev_start = 0;
+    int64_t total     = 0;
+    for (size_t j = 0; j < n_bufs; j++) {
+        const int64_t dev_len = src_ss.ne[j];
+        const int64_t lo = std::max(start, dev_start);
+        const int64_t hi = std::min(start + span, dev_start + dev_len);
+        const int64_t len = std::max<int64_t>(0, hi - lo);
+        view_ss.ne[j] = len;
+        total += len;
+        if (view_offs != nullptr) {
+            view_offs[j] = len > 0
+                ? inner_off + size_t(lo - dev_start) * axis_stride + outer_units * size_t(dev_len) * axis_stride
+                : 0;
+        }
+        dev_start += dev_len;
+    }
+    if (dev_start != src->ne[axis] || total != span) {
+        return false;
+    }
+
+    return true;
+}
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
@@ -1220,6 +1299,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
             } break;
         }
+        if (tensor->op == GGML_OP_VIEW) {
+            ggml_backend_meta_split_state view_ss;
+            if (ggml_backend_meta_view_split_direct(tensor, tensor->src[0], src_ss[0], n_bufs, view_ss, nullptr)) {
+                return view_ss;
+            }
+        }
         if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
             bool first_src_split_by_axis = true;
             const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
@@ -1357,6 +1442,15 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     GGML_ASSERT(ggml_nelements(tensor) == 0 || split_state.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
     GGML_ASSERT(split_state.n_segments <= 16);
 
+    std::vector<size_t> direct_view_offs;
+    bool direct_view = false;
+    if (tensor->op == GGML_OP_VIEW && tensor->view_src != nullptr && tensor->view_src == tensor->src[0]) {
+        const ggml_backend_meta_split_state src_ss = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true);
+        ggml_backend_meta_split_state direct_ss;
+        direct_view_offs.resize(n_simple_bufs);
+        direct_view = ggml_backend_meta_view_split_direct(tensor, tensor->view_src, src_ss, n_simple_bufs, direct_ss, direct_view_offs.data());
+    }
+
     int split_dim = split_state.axis;
 
     std::vector<ggml_tensor *> simple_tensors;
@@ -1404,7 +1498,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         t_ij->view_offs = tensor->view_offs;
         if (t_ij->view_src != nullptr && ggml_backend_buffer_is_meta(t_ij->view_src->buffer)) {
             t_ij->view_src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
-            if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
+            if (direct_view) {
+                t_ij->view_offs = direct_view_offs[j];
+                for (int k = 0; k < GGML_MAX_DIMS; k++) {
+                    t_ij->nb[k] = t_ij->view_src->nb[k];
+                }
+            } else if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
                 GGML_ASSERT(tensor->ne[split_dim] != 0);
                 const int split_dim_view_src = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis;
                 GGML_ASSERT(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS);

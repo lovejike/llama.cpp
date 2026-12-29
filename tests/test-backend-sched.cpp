@@ -172,6 +172,141 @@ static ggml_backend_sched_ptr create_test_scheduler(std::vector<ggml_backend_t> 
                 graph_size, parallel, /*op_offload =*/ false));
 }
 
+struct meta_view_split_ud {
+    const ggml_tensor * src = nullptr;
+    ggml_backend_meta_split_axis axis = GGML_BACKEND_SPLIT_AXIS_0;
+    int64_t ne[2] = { 0, 0 };
+};
+
+static ggml_backend_meta_split_state meta_view_split_state(const ggml_tensor * tensor, void * user_data) {
+    const meta_view_split_ud * ud = (const meta_view_split_ud *) user_data;
+    ggml_backend_meta_split_state state = {};
+    state.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    state.n_segments = 1;
+    state.nr[0] = 1;
+    if (tensor == ud->src) {
+        state.axis = ud->axis;
+        state.ne[0] = ud->ne[0];
+        state.ne[1] = ud->ne[1];
+    }
+    return state;
+}
+
+static test_result test_meta_view_split() {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        return skip("CPU device not found");
+    }
+
+    ggml_backend_dev_t meta_devs[2] = { cpu_dev, cpu_dev };
+    meta_view_split_ud ud;
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(meta_devs, 2, meta_view_split_state, &ud);
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu_dev, nullptr));
+
+    struct test_case_t {
+        ggml_backend_meta_split_axis axis;
+        int offset;
+        int width;
+    };
+    const test_case_t cases[] = {
+        { GGML_BACKEND_SPLIT_AXIS_0, 0, 2 },
+        { GGML_BACKEND_SPLIT_AXIS_0, 3, 2 },
+        { GGML_BACKEND_SPLIT_AXIS_0, 4, 2 },
+        { GGML_BACKEND_SPLIT_AXIS_0, 2, 4 },
+        { GGML_BACKEND_SPLIT_AXIS_1, 3, 2 },
+        { GGML_BACKEND_SPLIT_AXIS_1, 4, 2 },
+        { GGML_BACKEND_SPLIT_AXIS_1, 2, 3 },
+    };
+
+    for (const test_case_t & tc : cases) {
+        const bool split_axis1 = tc.axis == GGML_BACKEND_SPLIT_AXIS_1;
+        const int64_t ne0 = split_axis1 ? 2 : 8;
+        const int64_t ne1 = split_axis1 ? 8 : 2;
+
+        ggml_init_params params_static = {
+            /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_s(ggml_init(params_static));
+        ggml_tensor * src = ggml_new_tensor_2d(ctx_s.get(), GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(src, "meta_view_src");
+        ggml_tensor * zero = ggml_new_tensor_1d(ctx_s.get(), GGML_TYPE_F32, 1);
+        ggml_set_name(zero, "meta_view_zero");
+
+        ud.src = src;
+        ud.axis = tc.axis;
+        ud.ne[0] = 4;
+        ud.ne[1] = 4;
+
+        ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(meta_backend.get());
+        ggml_backend_buffer_ptr buf_s(ggml_backend_alloc_ctx_tensors_from_buft(ctx_s.get(), meta_buft));
+        if (!buf_s) {
+            return fail("failed to allocate static meta buffer");
+        }
+
+        std::vector<float> input(16);
+        for (int64_t row = 0; row < ne1; row++) {
+            for (int64_t col = 0; col < ne0; col++) {
+                input[col + row*ne0] = float(row*10 + col);
+            }
+        }
+        const float zero_val = 0.0f;
+        ggml_backend_tensor_set(src, input.data(), 0, input.size()*sizeof(float));
+        ggml_backend_tensor_set(zero, &zero_val, 0, sizeof(zero_val));
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ 8*ggml_tensor_overhead() + ggml_graph_overhead_custom(64, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_c(ggml_init(params_compute));
+        ggml_tensor * view = split_axis1
+            ? ggml_view_2d(ctx_c.get(), src, 2, tc.width, src->nb[1], tc.offset * src->nb[1])
+            : ggml_view_2d(ctx_c.get(), src, tc.width, 2, src->nb[1], tc.offset * sizeof(float));
+        ggml_set_name(view, "meta_view");
+        ggml_tensor * out = ggml_add(ctx_c.get(), view, zero);
+        ggml_set_name(out, "meta_view_out");
+
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx_c.get(), 64, false);
+        ggml_build_forward_expand(graph, out);
+
+        ggml_backend_t backends[2] = { meta_backend.get(), cpu_backend.get() };
+        ggml_backend_buffer_type_t bufts[2] = {
+            meta_buft,
+            ggml_backend_get_default_buffer_type(cpu_backend.get()),
+        };
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 64, false, false));
+        ggml_backend_sched_reset(sched.get());
+        for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(graph, i), meta_backend.get());
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+            return fail("axis=%d offset=%d width=%d: failed to allocate graph", (int) tc.axis, tc.offset, tc.width);
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+            return fail("axis=%d offset=%d width=%d: graph compute failed", (int) tc.axis, tc.offset, tc.width);
+        }
+
+        std::vector<float> output(tc.width*2, -1.0f);
+        ggml_backend_tensor_get(out, output.data(), 0, output.size()*sizeof(float));
+
+        for (int i = 0; i < tc.width*2; i++) {
+            const float expected = split_axis1
+                ? float((tc.offset + i/2)*10 + i%2)
+                : float((i/tc.width)*10 + tc.offset + i%tc.width);
+            if (output[i] != expected) {
+                return fail("axis=%d offset=%d width=%d: output[%d] = %g, expected %g",
+                        (int) tc.axis, tc.offset, tc.width, i, output[i], expected);
+            }
+        }
+        ggml_backend_sched_reset(sched.get());
+    }
+
+    return TEST_OK;
+}
+
 // the nodes of the graph together with the backend each of them is assigned to
 struct helper_graph {
     ggml_cgraph *              gf;
@@ -1552,10 +1687,17 @@ int main(int argc, char ** argv) {
 
     ggml_backend_load_all();
 
+    case_begin("test_meta_view_split");
+    case_end(test_meta_view_split());
+
     std::vector<ggml_backend_ptr> backends;
 
     // nothing to test with synchronous CPU backend only
     if (!initialize_backends(backends)) {
+        if (n_ok + n_skip != n_test) {
+            printf("%d/%d tests passed\n", n_ok, n_test);
+            return 1;
+        }
         return 0;
     }
 
