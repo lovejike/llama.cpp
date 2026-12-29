@@ -807,6 +807,16 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
+    // metadata overrides are applied in get_key(); get_arr() reads the arrays of the model directly, so an
+    // override of a key that holds an array would be silently ignored. reject it instead of ignoring the user's flag.
+    for (const auto & kv : kv_overrides) {
+        const int kid = gguf_find_key(metadata, kv.first.c_str());
+        if (kid >= 0 && gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
+            throw std::runtime_error(format("%s: metadata override for key '%s' is not supported: the key is an array",
+                    __func__, kv.first.c_str()));
+        }
+    }
+
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
 
