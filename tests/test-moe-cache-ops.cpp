@@ -22,6 +22,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 enum test_result {
     TEST_OK,
     TEST_FAIL,
@@ -1233,9 +1237,49 @@ static test_case borrow_case(size_t host_size = 0) {
     } };
 }
 
+#if defined(__APPLE__)
+static bool test_memory_available_port_refs(std::string & err) {
+    const mach_port_t host = mach_host_self();
+    mach_port_urefs_t refs_before = 0;
+    mach_port_urefs_t refs_after = 0;
+
+    kern_return_t ret = mach_port_get_refs(mach_task_self(), host, MACH_PORT_RIGHT_SEND, &refs_before);
+    if (ret != KERN_SUCCESS) {
+        mach_port_deallocate(mach_task_self(), host);
+        err = "mach_port_get_refs failed before query";
+        return false;
+    }
+
+    for (int i = 0; i < 100; ++i) {
+        (void) llama_get_memory_available();
+    }
+
+    ret = mach_port_get_refs(mach_task_self(), host, MACH_PORT_RIGHT_SEND, &refs_after);
+    mach_port_deallocate(mach_task_self(), host);
+    if (ret != KERN_SUCCESS) {
+        err = "mach_port_get_refs failed after query";
+        return false;
+    }
+    if (refs_after != refs_before) {
+        err = "host port refs changed from " + std::to_string(refs_before) + " to " + std::to_string(refs_after);
+        return false;
+    }
+    return true;
+}
+#endif
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
+#if defined(__APPLE__)
+    {
+        std::string err;
+        if (!test_memory_available_port_refs(err)) {
+            fprintf(stderr, "memory available port test: %s\n", err.c_str());
+            return 1;
+        }
+    }
+#endif
     if (!getenv("LLAMA_TEST_VERBOSE")) {
         llama_log_set([](ggml_log_level level, const char * text, void *) {
             if (level == GGML_LOG_LEVEL_ERROR) {

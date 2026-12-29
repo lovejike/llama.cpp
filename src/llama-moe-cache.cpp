@@ -565,7 +565,10 @@ static size_t llama_moe_cache_mem_available() {
     // free pages, plus the file pages and purgeable pages that can be reclaimed
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+    const mach_port_t host = mach_host_self();
+    const kern_return_t ret = host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (ret != KERN_SUCCESS) {
         return 0;
     }
     // on XNU, both vm.free_count and vm.external_page_count include vm.speculative_count;
