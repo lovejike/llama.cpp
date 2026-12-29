@@ -497,14 +497,14 @@ kernel void kernel_count_equal(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sgitg == 0) {
-        float v = 0.0f;
+        int32_t v = 0;
         if (tpitg.x < NSG) {
             v = shmem_i32[tpitg.x];
         }
 
-        float total = simd_sum(v);
+        int32_t total = simd_sum(v);
         if (tpitg.x == 0) {
-            atomic_fetch_add_explicit(dst, (int32_t) total, memory_order_relaxed);
+            atomic_fetch_add_explicit(dst, total, memory_order_relaxed);
         }
     }
 }
