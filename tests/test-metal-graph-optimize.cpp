@@ -9,6 +9,7 @@
 #include "ggml-metal-fusion.h"
 
 #include <cstdio>
+#include <sys/mman.h>
 #include <vector>
 
 static constexpr int     n_tensors = 64;
@@ -273,13 +274,51 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+static bool check_mapped_buffer_failure() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        std::printf("mapped buffer failure handling: no GPU backend: FAIL\n");
+        return false;
+    }
+
+    const size_t size = 4096;
+    void * none = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (none == MAP_FAILED) {
+        std::printf("mapped buffer failure handling: mmap failed: FAIL\n");
+        return false;
+    }
+    ggml_backend_buffer_t bad_none = ggml_backend_dev_buffer_from_host_ptr(dev, none, size, size);
+    const bool rejected_none = bad_none == nullptr;
+    if (bad_none) {
+        ggml_backend_buffer_free(bad_none);
+    }
+    munmap(none, size);
+
+    void * anon = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (anon == MAP_FAILED) {
+        std::printf("mapped buffer failure handling: valid mmap failed: FAIL\n");
+        return false;
+    }
+    ggml_backend_buffer_t good = ggml_backend_dev_buffer_from_host_ptr(dev, anon, size, size);
+    const bool accepted_valid = good != nullptr;
+    if (good) {
+        ggml_backend_buffer_free(good);
+    }
+    munmap(anon, size);
+
+    const bool ok = rejected_none && accepted_valid;
+    std::printf("mapped buffer failure handling: rejected PROT_NONE %d, accepted valid %d (expected 1, 1): %s\n",
+                rejected_none, accepted_valid, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_mapped_buffer_failure() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
