@@ -17,6 +17,41 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
+struct kv_test_batch {
+    std::vector<llama_token> token;
+    std::vector<llama_pos> pos;
+    std::vector<int32_t> n_seq_id;
+    std::vector<llama_seq_id> seq_ids;
+    std::vector<llama_seq_id *> seq_id_ptrs;
+    std::vector<int32_t> seq_idx;
+    std::vector<int8_t> output;
+    llama_seq_id seq_unq;
+    llama_ubatch ubatch = {};
+
+    kv_test_batch(llama_seq_id seq_id, llama_pos p0, uint32_t n)
+        : token(n, 1), pos(n), n_seq_id(n, 1), seq_ids(n, seq_id), seq_id_ptrs(n),
+          seq_idx(LLAMA_MAX_SEQ, -1), output(n, 1), seq_unq(seq_id) {
+        std::iota(pos.begin(), pos.end(), p0);
+        for (uint32_t i = 0; i < n; ++i) {
+            seq_id_ptrs[i] = &seq_ids[i];
+        }
+        seq_idx[seq_id] = 0;
+        ubatch.b_equal_seqs = 1;
+        ubatch.n_tokens = n;
+        ubatch.n_seq_tokens = n;
+        ubatch.n_seqs = 1;
+        ubatch.n_seqs_unq = 1;
+        ubatch.n_pos = 1;
+        ubatch.token = token.data();
+        ubatch.pos = pos.data();
+        ubatch.n_seq_id = n_seq_id.data();
+        ubatch.seq_id = seq_id_ptrs.data();
+        ubatch.seq_id_unq = &seq_unq;
+        ubatch.seq_idx = seq_idx.data();
+        ubatch.output = output.data();
+    }
+};
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -269,6 +304,54 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // prepare() must leave the cache unchanged when it rejects or accepts a batch.
+    // A dry-run placement can overwrite old SWA cells and purge neighboring cells of another sequence;
+    // the purge must only happen on the real apply, not during prepare().
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 8;
+        const uint32_t n_seq_max = 2;
+        const uint32_t n_swa = 3;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, n_seq_max, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+            kv_test_batch data(seq_id, p0, n);
+            const auto sinfo = kv.find_slot(data.ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, data.ubatch);
+        };
+
+        add(0, 0, 2);
+        add(0, 2, 4);
+        add(0, 6, 4);
+        add(1, 0, 1);
+        kv.seq_cp(0, 1, -1, -1);
+
+        std::vector<uint32_t> before0;
+        std::vector<uint32_t> before1;
+        kv.get_cells_in_pos_range(0, 0, 1000000, kv_size, before0);
+        kv.get_cells_in_pos_range(1, 0, 1000000, kv_size, before1);
+
+        kv_test_batch next(0, 10, 3);
+        const auto sinfos = kv.prepare({ next.ubatch });
+        GGML_ASSERT(sinfos.size() == 1);
+
+        std::vector<uint32_t> after0;
+        std::vector<uint32_t> after1;
+        kv.get_cells_in_pos_range(0, 0, 1000000, kv_size, after0);
+        kv.get_cells_in_pos_range(1, 0, 1000000, kv_size, after1);
+
+        GGML_ASSERT(before0 == after0);
+        GGML_ASSERT(before1 == after1);
+
+        kv.apply_ubatch(sinfos[0], next.ubatch);
+        GGML_ASSERT(kv.seq_pos_max(0) == 12);
     }
 
     llama_backend_free();
