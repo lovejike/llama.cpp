@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -1884,6 +1885,42 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+std::vector<float> llama_layer_split_positions(const std::vector<size_t> & layer_bytes) {
+    const size_t n = layer_bytes.size();
+    if (n <= 1) {
+        return {};
+    }
+
+    size_t total = 0;
+    for (const size_t bytes : layer_bytes) {
+        total += bytes;
+    }
+    if (total == 0) {
+        return {};
+    }
+
+    // layers of the same size: keep the layer index split, it is the same and has no rounding
+    bool uniform = true;
+    for (size_t j = 1; j < n; ++j) {
+        if (layer_bytes[j] != layer_bytes[0]) {
+            uniform = false;
+            break;
+        }
+    }
+    if (uniform) {
+        return {};
+    }
+
+    std::vector<float> res(n);
+    size_t before = 0;
+    for (size_t j = 0; j < n; ++j) {
+        res[j] = float(before)/float(total);
+        before += layer_bytes[j];
+    }
+
+    return res;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1976,13 +2013,67 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+
+    // [TAG_LAYER_SPLIT_WEIGHTS]
+    // layer split: place the split points on the accumulated weight of the offloaded layers instead of on their index.
+    // the layers of a model do not all have the same size and per-tensor overrides (e.g. --n-cpu-moe keeps the
+    // experts of some layers on the CPU) make the device weights even more uneven, so an index split can put all
+    // of the heavy layers on the last device. for layers of the same size this is the same as the index split.
+    std::vector<size_t> layer_bytes(act_gpu_layers, 0);
+
+    if (split_mode == LLAMA_SPLIT_MODE_LAYER && act_gpu_layers > 1 && n_devices() > 1) {
+        // the tensors that are moved off the device of their layer by a buffer type override
+        std::vector<std::regex> override_re;
+        for (const auto * ov = params.tensor_buft_overrides; ov != nullptr && ov->pattern != nullptr; ++ov) {
+            override_re.emplace_back(ov->pattern);
+        }
+
+        for (const auto & kv : ml.weights_map) {
+            const std::string & name = kv.first;
+            const ggml_tensor * t = kv.second.tensor;
+            if (t == nullptr) {
+                continue;
+            }
+
+            // the layer of the weight: the repeating layers, then the output layer (output_norm, output)
+            // the input layer is always on the CPU
+            int il = -1;
+            if (sscanf(name.c_str(), "blk.%d.", &il) != 1) {
+                il = name.rfind("output", 0) == 0 ? n_layer_all : -1;
+            }
+            const int j = il - i_gpu_start;
+            if (j < 0 || j >= act_gpu_layers) {
+                continue;
+            }
+
+            // a tensor that an override moves to another buffer type (e.g. to the CPU) is not on the device of the layer
+            if (std::any_of(override_re.begin(), override_re.end(), [&](const std::regex & re) { return std::regex_search(name, re); })) {
+                continue;
+            }
+
+            layer_bytes[j] += ggml_nbytes(t);
+        }
+    }
+
+    // the split position of layer il: the fraction of the offloaded weight that comes before it,
+    // or its layer index fraction when the layers do not differ in size
+    const std::vector<float> layer_split_pos = llama_layer_split_positions(layer_bytes);
+
+    auto get_layer_split_pos = [&](int il) -> float {
+        const int j = il - i_gpu_start;
+        if (layer_split_pos.empty()) {
+            return float(j)/act_gpu_layers;
+        }
+        return layer_split_pos[j];
+    };
+
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), get_layer_split_pos(il)) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};

@@ -1206,6 +1206,11 @@ struct llama_model_base : public llama_model {
 
 const char * llm_type_name(llm_type type);
 
+// [TAG_LAYER_SPLIT_WEIGHTS] the fraction of the offloaded weight that comes before each offloaded layer,
+// for the weight-based --split-mode layer split. returns an empty vector when the layers do not differ in
+// size - the layer index split is used then (it is the same and has no rounding).
+std::vector<float> llama_layer_split_positions(const std::vector<size_t> & layer_bytes);
+
 // convenience macro for loading local variables for load_tensors() in llama_model_base
 // note: cast to int64_t since we will use these for the tensor dimensions
 #define LLAMA_LOAD_LOCALS \
