@@ -273,13 +273,51 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+static bool check_gated_delta_net_support_limits() {
+    ggml_metal_device_t dev = ggml_metal_device_get(0, 1);
+    if (!dev) {
+        return false;
+    }
+
+    ggml_init_params params = { 32*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+
+    auto make_op = [&](int64_t K) {
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 1, 1, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 1, 1, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 1, 1, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,  1, 1, 1, 1);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,  1, 1, 1, 1);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 32, 1, 1);
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        ggml_tensor * out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+        return out;
+    };
+
+    ggml_tensor * ok_32767  = make_op(32767);
+    ggml_tensor * bad_32768 = make_op(32768);
+
+    const bool ok = ggml_metal_device_supports_op(dev, ok_32767) &&
+                   !ggml_metal_device_supports_op(dev, bad_32768);
+
+    ggml_free(ctx);
+    std::printf("GATED_DELTA_NET int16 K limit: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_gated_delta_net_support_limits() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
