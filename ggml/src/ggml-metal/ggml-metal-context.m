@@ -581,7 +581,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf retain];
                 [cmd_buf enqueue];
 
-                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, ctx->lib, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
@@ -807,6 +807,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         ggml_metal_op_t ctx_op = ggml_metal_op_init(
             ctx->dev,
+            ctx->lib,
             cmd_buf,
             ctx->gf,
             ctx->finfo,

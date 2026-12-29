@@ -34,6 +34,7 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
 struct ggml_metal_op {
     ggml_metal_op(
         ggml_metal_device_t dev,
+        ggml_metal_library_t lib,
         ggml_metal_cmd_buf_t cmd_buf,
         ggml_cgraph * gf,
         ggml_metal_fusion_info * finfo,
@@ -43,7 +44,7 @@ struct ggml_metal_op {
         bool use_capture,
         int  debug_graph) {
         this->dev             = dev;
-        this->lib             = ggml_metal_device_get_library(dev);
+        this->lib             = lib;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
@@ -126,6 +127,7 @@ private:
 
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
+        ggml_metal_library_t lib,
         ggml_metal_cmd_buf_t cmd_buf,
         ggml_cgraph * gf,
         ggml_metal_fusion_info * finfo,
@@ -136,6 +138,7 @@ ggml_metal_op_t ggml_metal_op_init(
         int debug_graph) {
     ggml_metal_op_t res = new ggml_metal_op(
         dev,
+        lib,
         cmd_buf,
         gf,
         finfo,

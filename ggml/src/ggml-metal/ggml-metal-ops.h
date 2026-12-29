@@ -12,6 +12,7 @@ struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
 
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
+        ggml_metal_library_t lib,
         ggml_metal_cmd_buf_t cmd_buf,
         struct ggml_cgraph * gf,
         struct ggml_metal_fusion_info * finfo,
