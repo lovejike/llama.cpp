@@ -70,7 +70,7 @@ struct llama_mlock {
     llama_mlock();
     ~llama_mlock();
 
-    void init(void * ptr);
+    void init(void * ptr, const llama_mmap::ranges & exclude = {});
     void grow_to(size_t target_size);
 
     static const bool SUPPORTED;
@@ -79,6 +79,11 @@ private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
+
+// the byte ranges of [begin, target) that llama_mlock::grow_to() locks: the memory that is not excluded
+// (the lazy ranges of an mmap model), with the excluded ranges rounded outward to the lock granularity so
+// that no page that touches an excluded range is locked. exclude must be sorted and merged (see llama_mlock::init).
+llama_mmap::ranges llama_mlock_lock_ranges(size_t begin, size_t target, const llama_mmap::ranges & exclude, size_t granularity);
 
 struct llama_memory_range {
     const void * addr;

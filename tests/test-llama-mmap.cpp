@@ -218,6 +218,22 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+static void check_mlock_ranges(testing & t) {
+    using ranges = llama_mmap::ranges;
+    const size_t G = 4096;
+
+    t.assert_true("no exclusion", llama_mlock_lock_ranges(0, 3*G, {}, G) == ranges{{0, 3*G}});
+    t.assert_true("exclusion splits the range", llama_mlock_lock_ranges(0, 4*G, {{G, 2*G}}, G) == ranges{{0, G}, {2*G, 4*G}});
+    t.assert_true("exclusion rounded outward", llama_mlock_lock_ranges(0, 4*G, {{G + 17, 2*G - 1}}, G) == ranges{{0, G}, {2*G, 4*G}});
+    t.assert_true("exclusion past the end", llama_mlock_lock_ranges(0, 2*G, {{G, 3*G}}, G) == ranges{{0, G}});
+    t.assert_true("exclusion after the target", llama_mlock_lock_ranges(0, 2*G, {{3*G, 4*G}}, G) == ranges{{0, 2*G}});
+    t.assert_true("whole range excluded", llama_mlock_lock_ranges(0, 2*G, {{0, 2*G}}, G).empty());
+
+    // grow_to() only locks what is new after `begin`
+    t.assert_true("begin before an exclusion", llama_mlock_lock_ranges(2*G, 4*G, {{G, 2*G}}, G) == ranges{{2*G, 4*G}});
+    t.assert_true("begin inside an exclusion", llama_mlock_lock_ranges(G + 1, 4*G, {{G, 2*G}}, G) == ranges{{2*G, 4*G}});
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +244,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mlock.ranges", [&] (testing & t) { check_mlock_ranges(t); });
     return t.summary();
 }

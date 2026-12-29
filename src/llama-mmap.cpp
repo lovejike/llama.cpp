@@ -958,7 +958,7 @@ struct llama_mlock::impl {
 #endif
 
         LLAMA_LOG_WARN("warning: failed to mlock %zu-byte buffer (after previously locking %zu bytes): %s\n%s",
-                size, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
+                size, locked, errmsg, suggest ? MLOCK_SUGGESTION : "");
         return false;
     }
 
@@ -981,7 +981,7 @@ struct llama_mlock::impl {
             }
             if (tries == 2) {
                 LLAMA_LOG_WARN("warning: failed to VirtualLock %zu-byte buffer (after previously locking %zu bytes): %s\n",
-                    len, size, llama_format_win_err(GetLastError()).c_str());
+                    len, locked, llama_format_win_err(GetLastError()).c_str());
                 return false;
             }
 
@@ -1021,11 +1021,23 @@ struct llama_mlock::impl {
     static void raw_unlock(const void * addr, size_t len) {}
 #endif
 
-    impl() : addr(NULL), size(0), failed_already(false) {}
+    impl() : addr(NULL), size(0), locked(0), failed_already(false) {}
 
-    void init(void * ptr) {
+    void init(void * ptr, const llama_mmap::ranges & exclude) {
         GGML_ASSERT(addr == NULL && size == 0);
         addr = ptr;
+        this->exclude = exclude;
+
+        std::sort(this->exclude.begin(), this->exclude.end());
+        size_t n = 0;
+        for (const auto & range : this->exclude) {
+            if (n > 0 && range.first <= this->exclude[n - 1].second) {
+                this->exclude[n - 1].second = std::max(this->exclude[n - 1].second, range.second);
+            } else {
+                this->exclude[n++] = range;
+            }
+        }
+        this->exclude.resize(n);
     }
 
     void grow_to(size_t target_size) {
@@ -1033,27 +1045,79 @@ struct llama_mlock::impl {
         if (failed_already) {
             return;
         }
-        size_t granularity = lock_granularity();
+        const size_t granularity = lock_granularity();
         target_size = (target_size + granularity - 1) & ~(granularity - 1);
-        if (target_size > size) {
-            if (raw_lock((uint8_t *) addr + size, target_size - size)) {
-                size = target_size;
-            } else {
-                failed_already = true;
+        if (target_size <= size) {
+            return;
+        }
+
+        auto lock = [&](size_t first, size_t last) {
+            if (first >= last) {
+                return true;
             }
+            if (!raw_lock((uint8_t *) addr + first, last - first)) {
+                return false;
+            }
+            locked += last - first;
+            return true;
+        };
+
+        bool ok = true;
+        for (const auto & range : llama_mlock_lock_ranges(size, target_size, exclude, granularity)) {
+            if (!lock(range.first, range.second)) {
+                ok = false;
+                break;
+            }
+        }
+
+        if (ok) {
+            size = target_size;
+        } else {
+            failed_already = true;
         }
     }
 
     void * addr;
     size_t size;
+    size_t locked;
+    llama_mmap::ranges exclude;
 
     bool failed_already;
 };
 
+llama_mmap::ranges llama_mlock_lock_ranges(size_t begin, size_t target, const llama_mmap::ranges & exclude, size_t granularity) {
+    llama_mmap::ranges res;
+    if (begin >= target) {
+        return res;
+    }
+
+    size_t cur = begin;
+    for (const auto & range : exclude) {
+        // round excluded ranges outward so no page touching a lazy range is locked
+        const size_t first = range.first & ~(granularity - 1);
+        const size_t last  = (range.second + granularity - 1) & ~(granularity - 1);
+        if (last <= cur) {
+            continue;
+        }
+        if (first >= target) {
+            break;
+        }
+        if (first > cur) {
+            res.emplace_back(cur, std::min(first, target));
+        }
+        cur = std::min(std::max(cur, last), target);
+    }
+    if (cur < target) {
+        res.emplace_back(cur, target);
+    }
+
+    return res;
+}
+
 llama_mlock::llama_mlock() : pimpl(std::make_unique<impl>()) {}
 llama_mlock::~llama_mlock() = default;
 
-void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
+void llama_mlock::init(void * ptr, const llama_mmap::ranges & exclude) { pimpl->init(ptr, exclude); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
