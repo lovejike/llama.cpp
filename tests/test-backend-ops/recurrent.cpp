@@ -565,6 +565,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 3, 1024, 2, 1}, {3, 1024, 1, 1}, false, 1));
 
+    // non-contiguous sequence views: short and long token kernels
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}, true));
+
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
