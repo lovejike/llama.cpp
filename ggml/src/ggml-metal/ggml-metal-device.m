@@ -2060,6 +2060,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
             }
+            if (op->src[1]->ne[2] > INT16_MAX || op->src[1]->ne[3] > INT16_MAX) {
+                return false;
+            }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                 return false;
             }
