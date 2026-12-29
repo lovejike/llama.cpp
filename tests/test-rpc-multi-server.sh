@@ -27,7 +27,7 @@ start_server() {
         if port_in_use "$server_port"; then
             continue
         fi
-        "$server" --device "$device" --host 127.0.0.1 --port "$server_port" >"$log" 2>&1 &
+        GGML_RPC_DEBUG=1 "$server" --device "$device" --host 127.0.0.1 --port "$server_port" >"$log" 2>&1 &
         server_pid=$!
         server_pids="$server_pids $server_pid"
         # wait up to 120s for the server to bind to the port
@@ -61,5 +61,11 @@ endpoint_b="127.0.0.1:${server_port}"
 
 if grep -q "has a data pointer but no buffer" "$test_dir/server-b.log"; then
     cat "$test_dir/server-b.log"
+    exit 1
+fi
+
+if ! grep -q "dropped .* stale graphs" "$test_dir/server-a.log"; then
+    echo "expected stale RPC graph eviction in server log"
+    cat "$test_dir/server-a.log"
     exit 1
 fi

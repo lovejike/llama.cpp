@@ -122,9 +122,9 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
-// Maximum number of graphs cached per device; client and server must use the same value
-// so that both sides clear their caches at the same point in the message stream
-const size_t GRAPH_CACHE_MAX = 1024;
+// A cached graph that has not been used for this many graph commands on its device is evicted.
+// Client and server must use the same value so that both sides evict the same uids in lockstep.
+const uint64_t GRAPH_CACHE_MAX_AGE = 1024;
 
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
@@ -735,7 +735,8 @@ private:
     };
 
     std::mutex graph_mutex;
-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_uids;
+    std::unordered_map<uint32_t, uint64_t> graph_clock;
 
     rpc_msg_queue queue;
     socket_ptr    sock;
@@ -1358,19 +1359,28 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
 void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
     std::lock_guard<std::mutex> lock(graph_mutex);
     GGML_ASSERT(cgraph->n_nodes > 0);
+
+    auto & clock = graph_clock[device];
+    ++clock;
+
     auto & device_graph_uids = graph_uids[device];
-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+    for (auto it = device_graph_uids.begin(); it != device_graph_uids.end(); ) {
+        if (clock - it->second >= GRAPH_CACHE_MAX_AGE) {
+            it = device_graph_uids.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    auto it_uid = cgraph->uid != 0 ? device_graph_uids.find(cgraph->uid) : device_graph_uids.end();
+    const bool reuse = it_uid != device_graph_uids.end();
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
     if (reuse) {
+        it_uid->second = clock;
         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
     } else {
         if (cgraph->uid != 0) {
-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                        __func__, device, device_graph_uids.size());
-                device_graph_uids.clear();
-            }
-            device_graph_uids.insert(cgraph->uid);
+            device_graph_uids[cgraph->uid] = clock;
         }
         rpc_writer writer = serialize_graph(device, cgraph, this);
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
@@ -1620,6 +1630,7 @@ public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
+        graph_clock.resize(backends.size(), 0);
         comm_states.resize(backends.size());
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
@@ -1658,7 +1669,8 @@ public:
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
-        ggml_cgraph          * graph;
+        ggml_cgraph          * graph     = nullptr;
+        uint64_t               last_used = 0; // value of graph_clock[device] at the last use
     };
 
 private:
@@ -1673,6 +1685,7 @@ private:
         return buffers.find(buffer) != buffers.end() ? buffer : nullptr;
     }
     void sync_all_backends();
+    void evict_stale_graphs(uint32_t device);
     void comm_free_device(uint32_t dev_id);
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
@@ -1711,6 +1724,8 @@ private:
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+    // per device: graph commands seen so far, used to expire unused cached graphs
+    std::vector<uint64_t> graph_clock;
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
@@ -2312,14 +2327,12 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                __func__, device, stored_graphs[device].size());
-        stored_graphs[device].clear();
-    }
+    // graphs with uid == 0 are not cached; expire unused entries in lockstep with the client
+    ++graph_clock[device];
+    evict_stale_graphs(device);
     stored_graph sg_tmp;
     stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
+    sg.last_used = graph_clock[device];
 
     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
     if (sg.buffer.size() < buf_size) {
@@ -2381,11 +2394,14 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     if (device >= backends.size()) {
         return false;
     }
+    ++graph_clock[device];
+    evict_stale_graphs(device);
     auto it = stored_graphs[device].find(request.uid);
     if (it == stored_graphs[device].end() || it->second.graph == nullptr) {
         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " not found\n", __func__, device, request.uid);
         return false;
     }
+    it->second.last_used = graph_clock[device];
     ggml_cgraph * graph = it->second.graph;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
@@ -2397,6 +2413,31 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
 void rpc_server::sync_all_backends() {
     for (ggml_backend_t backend : backends) {
         ggml_backend_synchronize(backend);
+    }
+}
+
+void rpc_server::evict_stale_graphs(uint32_t device) {
+    auto & sgs = stored_graphs[device];
+    const uint64_t now = graph_clock[device];
+
+    bool synced = false;
+    size_t n_evicted = 0;
+    for (auto it = sgs.begin(); it != sgs.end(); ) {
+        if (now - it->second.last_used >= GRAPH_CACHE_MAX_AGE) {
+            if (!synced) {
+                // the backend may still reference nodes of a recently computed graph
+                sync_all_backends();
+                synced = true;
+            }
+            it = sgs.erase(it);
+            ++n_evicted;
+        } else {
+            ++it;
+        }
+    }
+
+    if (n_evicted > 0) {
+        LOG_DBG("[%s] device: %u, dropped %zu stale graphs, %zu cached\n", __func__, device, n_evicted, sgs.size());
     }
 }
 

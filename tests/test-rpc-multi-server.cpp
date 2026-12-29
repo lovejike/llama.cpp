@@ -160,9 +160,8 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(result[i] == data_a[i] + data_b2[i]);
         }
 
-        // The server and the client must also agree on the number of cached graphs after a buffer is freed:
-        // both evict all of their graphs when GRAPH_CACHE_MAX (1024) is reached. Cache graphs, free a buffer,
-        // cache graph X and enough other graphs to reach the limit only with the graphs from before the free.
+        // The server and the client must agree on their cached graph state after a buffer is freed:
+        // freeing any buffer clears both caches, then graph X is cached and reused after further graphs.
         // The server must not drop X while the client still counts it as cached.
         for (int i = 0; i < 600; i++) {
             graph_add->uid = 0x10000 + i;
@@ -192,6 +191,29 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_get(c, result, 0, sizeof(result));
         for (int i = 0; i < 4; i++) {
             GGML_ASSERT(result[i] == data_a[i] + data_b3[i]);
+        }
+
+        // A cached graph unused for GRAPH_CACHE_MAX_AGE graph commands must be evicted on both sides.
+        // Reusing the old uid must serialize it again instead of sending GRAPH_RECOMPUTE for a missing entry.
+        const uint64_t uid_old = 0x40000;
+        graph_add->uid = uid_old;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 60; i++) {
+            graph_add->uid = 0x50000 + i;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        }
+        const uint64_t uid_active = 0x60000;
+        for (int i = 0; i < 1026; i++) {
+            graph_add->uid = uid_active;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        }
+        const float data_b4[4] = { 10000.0f, 20000.0f, 30000.0f, 40000.0f };
+        ggml_backend_tensor_set(b, data_b4, 0, sizeof(data_b4));
+        graph_add->uid = uid_old;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; i++) {
+            GGML_ASSERT(result[i] == data_a[i] + data_b4[i]);
         }
 
         ggml_backend_buffer_free(buffer_graph);
