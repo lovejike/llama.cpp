@@ -617,6 +617,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 32, 4));
     test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 128, 4));
 
+    // Metal WKV kernels require head_size == 64; the op itself supports other sizes on CPU
+    test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 4, 32, 4, 1));
+    test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 4, 32, 4, 1));
+
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 1, 1));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 1));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 4));
