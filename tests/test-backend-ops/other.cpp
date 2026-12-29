@@ -708,26 +708,33 @@ struct test_argmax : public test_case {
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
     const bool non_cont;
+    const bool transposed;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
+        return VARS_TO_STR5(type, ne, neg_inf, non_cont, transposed);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
             bool neg_inf = false,
-            bool non_cont = false)
-        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
+            bool non_cont = false,
+            bool transposed = false)
+        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont), transposed(transposed) {}
 
     bool run_whole_graph() override { return neg_inf; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = non_cont
-            ? ggml_new_tensor_2d(ctx, type, ne[0]*2, ne[1])
-            : ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * a = transposed
+            ? ggml_new_tensor_2d(ctx, type, ne[1], ne[0])
+            : non_cont
+                ? ggml_new_tensor_2d(ctx, type, ne[0]*2, ne[1])
+                : ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(a, "a");
 
-        if (non_cont) {
+        if (transposed) {
+            a = ggml_transpose(ctx, a);
+            ggml_set_name(a, "view_of_a");
+        } else if (non_cont) {
             a = ggml_view_2d(ctx, a, ne[0], ne[1], a->nb[1], 0);
             ggml_set_name(a, "view_of_a");
         }
@@ -747,6 +754,14 @@ struct test_argmax : public test_case {
             }
             if (neg_inf && strcmp(t->name, "a") == 0) {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (transposed && t->type == GGML_TYPE_F32) {
+                // unique values across the whole tensor keep every transposed row tie-free
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = (float) i;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_F32) {
                 // initialize with unique values to avoid ties
@@ -4273,6 +4288,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {4097, 2, 1, 1}, false, false, true));
     // a few long rows, which can take the TOP_K path
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {24577,  1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {129023, 3, 1, 1}));

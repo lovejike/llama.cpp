@@ -1610,20 +1610,31 @@ static void ggml_compute_forward_argmax_f32(
         return;
     }
 
-    assert(src0->nb[0] == sizeof(float));
     assert(dst->nb[0] == sizeof(float));
 
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
 
+    const size_t nb00 = src0->nb[0];
     const size_t nb01 = src0->nb[1];
-    const size_t nb0 = dst->nb[0];
+    const size_t nb0  = dst->nb[0];
 
     for (int64_t i1 = 0; i1 < ne01; i1++) {
-        float * src = (float *) ((char *) src0->data + i1*nb01);
-        int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
+        const char * src = (const char *) src0->data + i1*nb01;
+        int32_t * dst_ = (int32_t *) ((char *) dst->data + i1*nb0);
         int v = 0;
-        ggml_vec_argmax_f32(ne00, &v, src);
+        if (nb00 == sizeof(float)) {
+            ggml_vec_argmax_f32(ne00, &v, (const float *) src);
+        } else {
+            float max = -INFINITY;
+            for (int64_t i0 = 0; i0 < ne00; i0++) {
+                const float x = *(const float *) (src + i0*nb00);
+                max = MAX(max, x);
+                if (max == x) {
+                    v = (int) i0;
+                }
+            }
+        }
         dst_[0] = v;
     }
 }

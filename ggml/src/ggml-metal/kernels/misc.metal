@@ -10,14 +10,15 @@ kernel void kernel_argmax_f32(
         uint  sgitg[[simdgroup_index_in_threadgroup]],
         uint  tiisg[[thread_index_in_simdgroup]],
         uint    ntg[[threads_per_threadgroup]]) {
-    device const float * x_row = (device const float *) ((device const char *) src0 + tgpig * args.nb01);
+    device const char * x_row = (device const char *) src0 + tgpig * args.nb01;
 
     float   lmax = -INFINITY;
     int32_t larg = -1;
 
     for (int i00 = tpitg; i00 < args.ne00; i00 += ntg) {
-        if (x_row[i00] > lmax || (larg < 0 && x_row[i00] == lmax)) {
-            lmax = x_row[i00];
+        const float x = *(device const float *) (x_row + i00 * args.nb00);
+        if (x > lmax || (larg < 0 && x == lmax)) {
+            lmax = x;
             larg = i00;
         }
     }
@@ -78,14 +79,15 @@ kernel void kernel_argmax_part_f32(
     const int start = part * chunk;
     const int end   = min(start + chunk, ne00);
 
-    device const float * x_row = (device const float *) ((device const char *) src0 + row * args.nb01);
+    device const char * x_row = (device const char *) src0 + row * args.nb01;
 
     float   lmax = -INFINITY;
     int32_t larg = -1;
 
     for (int i00 = start + tpitg.x; i00 < end; i00 += ntg.x) {
-        if (x_row[i00] > lmax || (larg < 0 && x_row[i00] == lmax)) {
-            lmax = x_row[i00];
+        const float x = *(device const float *) (x_row + i00 * args.nb00);
+        if (x > lmax || (larg < 0 && x == lmax)) {
+            lmax = x;
             larg = i00;
         }
     }

@@ -1481,6 +1481,7 @@ typedef struct {
 
 typedef struct {
     int64_t ne00;
+    uint64_t nb00;
     uint64_t nb01;
     int64_t npart;
     int64_t ne01;

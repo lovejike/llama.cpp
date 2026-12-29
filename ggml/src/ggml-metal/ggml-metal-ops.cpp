@@ -5974,6 +5974,7 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_kargs_argmax args = {
         /*.ne00  = */ ne00,
+        /*.nb00  = */ nb00,
         /*.nb01  = */ nb01,
         /*.npart = */ npart,
         /*.ne01  = */ ne01,
