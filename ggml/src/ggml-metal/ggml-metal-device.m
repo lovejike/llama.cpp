@@ -2055,7 +2055,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[0] % 32 == 0;
         case GGML_OP_SOLVE_TRI:
-            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+            // n and k are passed to the kernel as int16 function constants
+            return has_simdgroup_reduction &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->ne[0] <= INT16_MAX &&
+                op->src[1]->ne[1] <= INT16_MAX;
         case GGML_OP_MUL_MAT:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
