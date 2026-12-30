@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -1693,6 +1694,45 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// name of a device that offloads large MUL_MAT_ID batches from host memory (e.g. Metal on unified
+// memory, from 32 tokens on), or nullptr if none does
+static const char * common_moe_experts_offload_device() {
+    ggml_tensor probe = {};
+    probe.op    = GGML_OP_MUL_MAT_ID;
+    probe.type  = GGML_TYPE_F32;
+    probe.ne[0] = 1;
+    probe.ne[1] = 8;   // experts used per token
+    probe.ne[2] = 512; // a prompt-sized batch
+    probe.ne[3] = 1;
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_dev_offload_op(dev, &probe)) {
+            return ggml_backend_dev_name(dev);
+        }
+    }
+
+    return nullptr;
+}
+
+// true when a tensor override sends MoE expert weights to the CPU
+static bool common_has_cpu_moe_override(const common_params & params) {
+    for (const auto & ov : params.tensor_buft_overrides) {
+        if (ov.pattern == nullptr) {
+            break;
+        }
+        if (ov.buft == ggml_backend_cpu_buffer_type() && strstr(ov.pattern, "exps") != nullptr) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -1709,6 +1749,20 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+
+    // the CPU extra buffer types (repacked weights) are not host buffers, so a device that offloads
+    // large MUL_MAT_ID batches from host memory cannot read them: when MoE expert weights are
+    // overridden to the CPU and op offload is enabled, keep the host buffer types so that the
+    // device computes the prompt processing of those layers
+    if (mparams.use_extra_bufts && !params.no_op_offload && common_has_cpu_moe_override(params)) {
+        if (const char * dev_name = common_moe_experts_offload_device()) {
+            mparams.use_extra_bufts = false;
+            static std::once_flag once;
+            std::call_once(once, [dev_name] {
+                LOG_WRN("common: MoE experts overridden to the CPU stay in host buffers: weight repacking would keep %s from offloading large MUL_MAT_ID batches\n", dev_name);
+            });
+        }
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
