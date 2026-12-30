@@ -1181,6 +1181,32 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     return nullptr;
 }
 
+// name of a device that offloads large MUL_MAT_ID batches from host memory (e.g. Metal on unified
+// memory with 32 or more tokens), or nullptr if none does: the scheduler computes the experts of
+// the layers that stay in host memory on that device during prompt processing
+static const char * llama_model_offloads_mul_mat_id_batches() {
+    ggml_tensor probe = {};
+    probe.op    = GGML_OP_MUL_MAT_ID;
+    probe.type  = GGML_TYPE_F32;
+    probe.ne[0] = 1;
+    probe.ne[1] = 8;   // experts used per token
+    probe.ne[2] = 512; // a prompt-sized batch
+    probe.ne[3] = 1;
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_dev_offload_op(dev, &probe)) {
+            return ggml_backend_dev_name(dev);
+        }
+    }
+
+    return nullptr;
+}
+
 ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -1401,6 +1427,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+
+                        // the CPU extra buffer types (repacked weights) are not host buffers, so the
+                        // scheduler cannot offload ops from them: tell when a device would offload
+                        // large MUL_MAT_ID batches from host memory instead
+                        if (op == GGML_OP_MUL_MAT_ID && buft != nullptr && !ggml_backend_buft_is_host(buft)) {
+                            static std::once_flag once;
+                            std::call_once(once, [&] {
+                                if (const char * dev_name = llama_model_offloads_mul_mat_id_batches()) {
+                                    LLAMA_LOG_WARN("llama_model_loader: MoE expert tensors overridden to the CPU are in the CPU-only buffer type %s, "
+                                            "which %s cannot offload: consider using --repack 0 for faster prompt processing\n",
+                                            ggml_backend_buft_name(buft), dev_name);
+                                }
+                            });
+                        }
+
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
